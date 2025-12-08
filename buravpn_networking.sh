@@ -96,6 +96,20 @@ if [ "$MODE" = "travel" ]; then
     uci set firewall.bura_lan_to_vpn.dest='buraVPN'
     uci set firewall.bura_lan_to_vpn.enabled='1'
 
+    # Disable LAN->WAN forwarding (killswitch - force VPN only)
+    log_warn "Disabling LAN->WAN forwarding to enforce VPN-only traffic (killswitch)..."
+
+    # Find the LAN->WAN forwarding rule
+    LAN_WAN_FWD=$(uci show firewall | grep "forwarding\[" | grep "\.src='lan'" | grep "\.dest='wan'" | cut -d'.' -f1-2 | head -n1)
+
+    if [ -n "$LAN_WAN_FWD" ]; then
+        log_info "Found LAN->WAN forwarding rule: $LAN_WAN_FWD"
+        uci set ${LAN_WAN_FWD}.enabled='0'
+        log_info "Disabled LAN->WAN forwarding - traffic MUST go through VPN"
+    else
+        log_warn "LAN->WAN forwarding rule not found (may already be disabled)"
+    fi
+
     # Disable exit-node forwarding if it exists
     uci set firewall.bura_vpn_to_wan.enabled='0' 2>/dev/null
 
@@ -112,6 +126,16 @@ elif [ "$MODE" = "exit-node" ]; then
     uci set firewall.bura_vpn_to_wan.src='buraVPN'
     uci set firewall.bura_vpn_to_wan.dest='wan'
     uci set firewall.bura_vpn_to_wan.enabled='1'
+
+    # Re-enable LAN->WAN for exit node (it needs normal internet access)
+    log_info "Re-enabling LAN->WAN forwarding for exit node..."
+
+    LAN_WAN_FWD=$(uci show firewall | grep "forwarding\[" | grep "\.src='lan'" | grep "\.dest='wan'" | cut -d'.' -f1-2 | head -n1)
+
+    if [ -n "$LAN_WAN_FWD" ]; then
+        uci set ${LAN_WAN_FWD}.enabled='1'
+        log_info "Enabled LAN->WAN forwarding"
+    fi
 
     # Disable travel-router forwarding if it exists
     uci set firewall.bura_lan_to_vpn.enabled='0' 2>/dev/null
@@ -151,7 +175,27 @@ if [ "$MODE" = "exit-node" ]; then
     ip route del 128.0.0.0/1 dev wt0 2>/dev/null && log_info "Removed 128.0.0.0/1" || log_warn "Route 128.0.0.0/1 not found"
 
 elif [ "$MODE" = "travel" ]; then
-    log_info "TRAVEL ROUTER: Adding split default routes..."
+    log_info "TRAVEL ROUTER: Configuring VPN killswitch routes..."
+
+    # Remove any existing default routes that could leak traffic
+    log_warn "Removing default routes to prevent leaks (killswitch)..."
+
+    # Get all default routes
+    DEFAULT_ROUTES=$(ip route show | grep "^default" | grep -v "wt0")
+
+    if [ -n "$DEFAULT_ROUTES" ]; then
+        while IFS= read -r route; do
+            log_info "Removing: $route"
+            ip route del $route 2>/dev/null
+        done << EOF
+$DEFAULT_ROUTES
+EOF
+    else
+        log_info "No non-VPN default routes found"
+    fi
+
+    # Add split default routes through VPN
+    log_info "Adding split default routes through VPN..."
 
     ROUTE1=$(ip route show | grep "0.0.0.0/1 dev wt0")
     ROUTE2=$(ip route show | grep "128.0.0.0/1 dev wt0")
@@ -167,6 +211,8 @@ elif [ "$MODE" = "travel" ]; then
     else
         log_warn "Route 128.0.0.0/1 already exists"
     fi
+
+    log_warn "KILLSWITCH ACTIVE: If VPN goes down, internet will be blocked!"
 fi
 
 echo ""
@@ -199,11 +245,13 @@ log_info "Mode: $MODE"
 log_info "Zone: buraVPN (wt0)"
 
 if [ "$MODE" = "travel" ]; then
-    log_info "Forwarding: LAN -> buraVPN"
-    log_info "Routes: Split default (0.0.0.0/1, 128.0.0.0/1)"
+    log_info "Forwarding: LAN -> buraVPN ONLY"
+    log_info "Routes: VPN-only (0.0.0.0/1, 128.0.0.0/1 via wt0)"
+    log_warn "KILLSWITCH ENABLED: LAN->WAN disabled, default routes removed"
+    log_warn "If VPN goes down, internet access will be BLOCKED (no leaks)"
 else
-    log_info "Forwarding: buraVPN -> WAN"
-    log_info "Routes: Normal default (split routes removed)"
+    log_info "Forwarding: buraVPN -> WAN, LAN -> WAN"
+    log_info "Routes: Normal default (exit node mode)"
 fi
 
 log_info "IP Rule: 100.77.0.0/16 -> main table"
@@ -215,6 +263,7 @@ log_info "============================================"
 echo ""
 log_info "To verify configuration:"
 log_info "  - Firewall zones: uci show firewall | grep bura"
+log_info "  - Firewall fwd:   uci show firewall | grep forwarding"
 log_info "  - IP forwarding:  cat /proc/sys/net/ipv4/ip_forward"
 log_info "  - IP rules:       ip rule show"
 log_info "  - Routes:         ip route show"
