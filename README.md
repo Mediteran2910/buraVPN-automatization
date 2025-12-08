@@ -13,14 +13,14 @@ Easily configure your router as either an **Exit Node** or **Travel Router** wit
 ### Quick Install (One-liner)
 
 ```bash
-wget -O - https://raw.githubusercontent.com/YOUR_USERNAME/buraVPN/main/install.sh | sh
+wget -O - https://raw.githubusercontent.com/mediteran2910/buraVPN-automatization/main/install.sh | sh
 ```
 
 ### Manual Install
 
 ```bash
 # Download the script
-wget https://raw.githubusercontent.com/YOUR_USERNAME/buraVPN/main/buravpn_networking.sh -O /usr/bin/buravpn_networking
+wget https://raw.githubusercontent.com/mediteran2910/buraVPN-automatization/main/buravpn_networking.sh -O /usr/bin/buravpn_networking
 
 # Make it executable
 chmod +x /usr/bin/buravpn_networking
