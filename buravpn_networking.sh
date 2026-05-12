@@ -32,140 +32,84 @@ fi
 
 log_info "Configuring buraVPN in mode: $MODE"
 
-log_info "Step 1: Configuring VPN zone..."
-
-ZONE_EXISTS=$(uci show firewall.bura_vpn_zone 2>/dev/null)
-
-if [ -z "$ZONE_EXISTS" ]; then
-    log_info "Creating buraVPN zone..."
-    uci set firewall.bura_vpn_zone=zone
-    uci set firewall.bura_vpn_zone.name='buraVPN'
-    uci set firewall.bura_vpn_zone.input='ACCEPT'
-    uci set firewall.bura_vpn_zone.output='ACCEPT'
-    uci set firewall.bura_vpn_zone.forward='ACCEPT'
-    uci set firewall.bura_vpn_zone.masq='1'
-    uci set firewall.bura_vpn_zone.device='wt0'
-else
-    log_warn "buraVPN zone already exists, updating..."
-    uci set firewall.bura_vpn_zone.name='buraVPN'
-    uci set firewall.bura_vpn_zone.input='ACCEPT'
-    uci set firewall.bura_vpn_zone.output='ACCEPT'
-    uci set firewall.bura_vpn_zone.forward='ACCEPT'
-    uci set firewall.bura_vpn_zone.masq='1'
-    uci set firewall.bura_vpn_zone.device='wt0'
+if [ "$MODE" = "exit-node" ]; then
+    log_info "Exit-node mode: nothing to configure on Beryl (handled out of the box)."
+    exit 0
 fi
 
-log_info "Step 2: Configuring forwarding rules..."
+# travel mode
 
-if [ "$MODE" = "travel" ]; then
-    log_info "Configuring TRAVEL ROUTER mode (LAN -> VPN)..."
-    
-    FWD_EXISTS=$(uci show firewall.bura_lan_to_vpn 2>/dev/null)
-    
-    if [ -z "$FWD_EXISTS" ]; then
-        log_info "Creating LAN->VPN forwarding..."
-        uci set firewall.bura_lan_to_vpn=forwarding
+# Each rule is added only if a matching one isn't already present, so this
+# script is safe to re-run when the heartbeat re-applies the config.
+
+apply_iptables() {
+    table="$1"
+    chain="$2"
+    shift 2
+    if iptables -t "$table" -C "$chain" "$@" 2>/dev/null; then
+        log_warn "iptables -t $table $chain $* already present, skipping"
+    else
+        iptables -t "$table" -A "$chain" "$@" && \
+            log_info "Added iptables -t $table -A $chain $*" || \
+            log_error "Failed: iptables -t $table -A $chain $*"
     fi
-    
-    uci set firewall.bura_lan_to_vpn.src='lan'
-    uci set firewall.bura_lan_to_vpn.dest='buraVPN'
-    uci set firewall.bura_lan_to_vpn.enabled='1'
-    
-    uci set firewall.bura_vpn_to_wan.enabled='0' 2>/dev/null
-    
-elif [ "$MODE" = "exit-node" ]; then
-    log_info "Configuring EXIT NODE mode (VPN -> WAN)..."
-    
-    FWD_EXISTS=$(uci show firewall.bura_vpn_to_wan 2>/dev/null)
-    
-    if [ -z "$FWD_EXISTS" ]; then
-        log_info "Creating VPN->WAN forwarding..."
-        uci set firewall.bura_vpn_to_wan=forwarding
+}
+
+insert_iptables() {
+    chain="$1"
+    shift
+    if iptables -C "$chain" "$@" 2>/dev/null; then
+        log_warn "iptables $chain $* already present, skipping"
+    else
+        iptables -I "$chain" "$@" && \
+            log_info "Inserted iptables -I $chain $*" || \
+            log_error "Failed: iptables -I $chain $*"
     fi
-    
-    uci set firewall.bura_vpn_to_wan.src='buraVPN'
-    uci set firewall.bura_vpn_to_wan.dest='wan'
-    uci set firewall.bura_vpn_to_wan.enabled='1'
-    
-    uci set firewall.bura_lan_to_vpn.enabled='0' 2>/dev/null
-fi
+}
 
+log_info "Step 1: Mark LAN forward traffic (mangle FORWARD, mark 0x1)"
+apply_iptables mangle FORWARD -i br-lan -j MARK --set-mark 0x1
 
-log_info "Committing firewall changes..."
-uci commit firewall
-
-log_info "Step 3: Configuring IP rules..."
-
-RULE_EXISTS=$(ip rule show | grep "from 100.77.0.0/16 lookup main")
-
-if [ -z "$RULE_EXISTS" ]; then
-    log_info "Adding IP rule: from 100.77.0.0/16 lookup main priority 1050"
-    ip rule add from 100.77.0.0/16 lookup main priority 1050
+log_info "Step 2: Route marked traffic via the netbird table"
+if ip rule show | grep -q "fwmark 0x1 lookup netbird"; then
+    log_warn "ip rule for fwmark 0x1 already present, skipping"
 else
-    log_warn "IP rule already exists, skipping..."
+    ip rule add fwmark 0x1 lookup netbird priority 100 && \
+        log_info "Added ip rule: fwmark 0x1 lookup netbird priority 100" || \
+        log_error "Failed to add ip rule (is the 'netbird' table defined? netbird usually creates it when wt0 comes up)"
 fi
 
-log_info "Step 4: Configuring routes..."
+log_info "Step 3: Masquerade traffic leaving wt0"
+apply_iptables nat POSTROUTING -o wt0 -j MASQUERADE
+
+log_info "Step 4: Allow LAN -> wt0 forwarding"
+insert_iptables FORWARD -i br-lan -o wt0 -j ACCEPT
+
+log_info "Step 5: Allow return traffic wt0 -> LAN (established/related)"
+insert_iptables FORWARD -i wt0 -o br-lan -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 
 if ! ip link show wt0 >/dev/null 2>&1; then
-    log_warn "Netbird interface (wt0) is not up!"
-    log_warn "Routes will be configured, but may not work until Netbird is started."
+    log_warn "Netbird interface (wt0) is not up — rules are in place but won't pass traffic until netbird connects."
 fi
-
-if [ "$MODE" = "exit-node" ]; then
-    log_info "EXIT NODE: Removing split default routes (if they exist)..."
-    
-    ip route del 0.0.0.0/1 dev wt0 2>/dev/null && log_info "Removed 0.0.0.0/1" || log_warn "Route 0.0.0.0/1 not found"
-    ip route del 128.0.0.0/1 dev wt0 2>/dev/null && log_info "Removed 128.0.0.0/1" || log_warn "Route 128.0.0.0/1 not found"
-    
-elif [ "$MODE" = "travel" ]; then
-    log_info "TRAVEL ROUTER: Adding split default routes..."
-    
-    ROUTE1=$(ip route show | grep "0.0.0.0/1 dev wt0")
-    ROUTE2=$(ip route show | grep "128.0.0.0/1 dev wt0")
-    
-    if [ -z "$ROUTE1" ]; then
-        ip route add 0.0.0.0/1 dev wt0 && log_info "Added 0.0.0.0/1 dev wt0" || log_error "Failed to add 0.0.0.0/1"
-    else
-        log_warn "Route 0.0.0.0/1 already exists"
-    fi
-    
-    if [ -z "$ROUTE2" ]; then
-        ip route add 128.0.0.0/1 dev wt0 && log_info "Added 128.0.0.0/1 dev wt0" || log_error "Failed to add 128.0.0.0/1"
-    else
-        log_warn "Route 128.0.0.0/1 already exists"
-    fi
-fi
-
-log_info "Step 5: Restarting firewall..."
-/etc/init.d/firewall restart
 
 echo ""
 log_info "============================================"
-log_info "buraVPN Configuration Complete!"
+log_info "buraVPN travel-router configuration applied"
 log_info "============================================"
-log_info "Mode: $MODE"
-log_info "Zone: buraVPN (wt0)"
-
-if [ "$MODE" = "travel" ]; then
-    log_info "Forwarding: LAN -> buraVPN"
-    log_info "Routes: Split default (0.0.0.0/1, 128.0.0.0/1)"
-else
-    log_info "Forwarding: buraVPN -> WAN"
-    log_info "Routes: Normal default (split routes removed)"
-fi
-
-log_info "IP Rule: 100.77.0.0/16 -> main table"
+log_info "Mode: travel"
+log_info "Mark:  br-lan FORWARD -> 0x1"
+log_info "Rule:  fwmark 0x1 lookup netbird (priority 100)"
+log_info "NAT:   POSTROUTING -o wt0 MASQUERADE"
+log_info "FWD:   br-lan <-> wt0 (return: RELATED,ESTABLISHED)"
 log_info "============================================"
-
-echo ""
-log_info "To verify configuration:"
-log_info "  - Firewall: uci show firewall | grep bura"
-log_info "  - IP Rules: ip rule show"
-log_info "  - Routes:   ip route show"
-log_info ""
+log_info "Verify:"
+log_info "  ip rule show | grep netbird"
+log_info "  iptables -t mangle -S FORWARD"
+log_info "  iptables -t nat -S POSTROUTING"
+log_info "  iptables -S FORWARD"
 
 if command -v netbird >/dev/null 2>&1; then
+    echo ""
     log_info "Netbird status:"
     netbird status 2>/dev/null || log_warn "Netbird is not running"
 fi

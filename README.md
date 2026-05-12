@@ -1,163 +1,90 @@
-# buraVPN-automatization
+# buraVPN networking rules (Beryl)
 
-Easily configure your router as either an **Exit Node** or **Travel Router** with proper firewall zones, forwarding rules, and routing tables.
+Configures a GL.iNet Beryl router as a **travel router** that pushes LAN traffic through the NetBird tunnel. **Exit-node** mode is a no-op on Beryl — the stock firewall + NetBird routing handle it out of the box, so the heartbeat client can still call `buravpn_networking exit-node` safely without anything to undo.
 
 ## Requirements
 
-- OpenWrt or GL.iNet router
-- Netbird installed and configured
-- Root access via SSH
+- OpenWrt / GL.iNet Beryl
+- NetBird installed and connected (`wt0` is up, the `netbird` routing table exists)
+- Root shell
 
-## Installation
+## Install
 
-### Quick Install (One-liner)
+### One-liner
 
 ```bash
 wget -O - https://raw.githubusercontent.com/mediteran2910/buraVPN-automatization/main/install.sh | sh
 ```
 
-### Manual Install
+### Manual
 
 ```bash
-# Download the script
 wget https://raw.githubusercontent.com/mediteran2910/buraVPN-automatization/main/buravpn_networking.sh -O /usr/bin/buravpn_networking
-
-# Make it executable
 chmod +x /usr/bin/buravpn_networking
 ```
 
 ## Usage
 
-### Configure as Travel Router
-
 ```bash
-buravpn_networking travel
+buravpn_networking travel       # apply travel-router rules
+buravpn_networking exit-node    # no-op on Beryl, logs and exits 0
 ```
 
-This will:
+The heartbeat client invokes this script automatically whenever the tunnel role changes (see `client-beryl/heartbeat/tunnel.go`). The script is idempotent — re-runs check each rule with `iptables -C` / `ip rule show` before adding, so duplicate rules won't stack.
 
-- Route all LAN traffic through the Netbird VPN
-- Configure split default routes (0.0.0.0/1, 128.0.0.0/1)
-- Set up LAN → VPN forwarding
+## What travel mode does
 
-### Configure as Exit Node
+Five commands, each guarded against duplicate insertion:
 
-```bash
-buravpn_networking exit-node
+```sh
+iptables -t mangle -A FORWARD -i br-lan -j MARK --set-mark 0x1
+ip rule add fwmark 0x1 lookup netbird priority 100
+iptables -t nat -A POSTROUTING -o wt0 -j MASQUERADE
+iptables -I FORWARD -i br-lan -o wt0 -j ACCEPT
+iptables -I FORWARD -i wt0 -o br-lan -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 ```
 
-This will:
+In plain English:
 
-- Accept traffic from other Netbird peers
-- Route VPN traffic to WAN (internet)
-- Remove split default routes
-- Set up VPN → WAN forwarding
+1. Mark every packet forwarded from LAN with `0x1`.
+2. Route marked packets through NetBird's routing table.
+3. NAT packets leaving `wt0` so the exit node sees a single source IP.
+4. Permit LAN → `wt0` in the filter table.
+5. Permit return traffic `wt0` → LAN for established / related flows.
 
-### Switch Between Modes
-
-Simply run the command with the new mode:
-
-```bash
-# Currently travel, switch to exit-node
-buravpn_networking exit-node
-
-# Switch back to travel
-buravpn_networking travel
-```
-
-## Verification
-
-After running the script, verify the configuration:
+## Verify
 
 ```bash
-# Check firewall zones
-uci show firewall | grep bura
-
-# Check IP rules
-ip rule show
-
-# Check routes
-ip route show
-
-# Check Netbird status
+ip rule show | grep netbird
+iptables -t mangle -S FORWARD
+iptables -t nat   -S POSTROUTING
+iptables          -S FORWARD
 netbird status
 ```
 
-## What It Does
-
-### Common (Both Modes)
-
-1. Creates `buraVPN` firewall zone for wt0 interface
-2. Adds IP rule: `from 100.77.0.0/16 lookup main priority 1050`
-3. Configures masquerading (NAT) for VPN zone
-
-### Travel Router Mode
-
-- **Forwarding**: LAN → buraVPN
-- **Routes**: Adds split default routes through VPN
-- **Use Case**: Mobile router that routes all client traffic through exit node
-
-### Exit Node Mode
-
-- **Forwarding**: buraVPN → WAN
-- **Routes**: Removes split default routes
-- **Use Case**: Home router that provides internet access to travel routers
+You should see the four iptables rules and an `ip rule` at priority 100 pointing at the `netbird` table.
 
 ## Troubleshooting
 
-### No Internet on Travel Router
+**`ip rule add` fails with "table netbird does not exist"** — NetBird hasn't created its routing table yet. Bring the tunnel up first (`netbird up`), confirm `wt0` exists, then re-run the script.
 
-```bash
-# Check if split routes exist
-ip route show | grep wt0
+**No internet on LAN clients** — confirm `wt0` is up, the `netbird` table has a default route, and the exit-node side is reachable. The five rules above only do their job if NetBird's own routing is healthy.
 
-# Should show:
-# 0.0.0.0/1 dev wt0
-# 128.0.0.0/1 dev wt0
-```
-
-### Exit Node Not Working
-
-```bash
-# Check if IP rule exists
-ip rule show | grep 100.77
-
-# Should show:
-# 1050:   from 100.77.0.0/16 lookup main
-```
-
-### Netbird Not Connected
-
-```bash
-netbird status
-
-# If not connected, connect first:
-netbird up
-```
+**Heartbeat keeps re-applying** — the script is idempotent; repeated invocations should be cheap. If you see duplicate rules, check whether `iptables -C` failed (e.g., because the syntax shifted) and adjust.
 
 ## Uninstall
 
 ```bash
-# Remove the script
 rm /usr/bin/buravpn_networking
 
-# Clean up firewall config (optional)
-uci delete firewall.bura_vpn_zone
-uci delete firewall.bura_lan_to_vpn
-uci delete firewall.bura_vpn_to_wan
-uci commit firewall
-/etc/init.d/firewall restart
-
-# Remove IP rule
-ip rule del from 100.77.0.0/16 lookup main priority 1050
-
-# Remove routes (if travel mode)
-ip route del 0.0.0.0/1 dev wt0
-ip route del 128.0.0.0/1 dev wt0
+# Remove travel-mode rules (safe to ignore "no chain/target/match" warnings)
+iptables -t mangle -D FORWARD -i br-lan -j MARK --set-mark 0x1
+ip rule del fwmark 0x1 lookup netbird priority 100
+iptables -t nat   -D POSTROUTING -o wt0 -j MASQUERADE
+iptables          -D FORWARD -i br-lan -o wt0 -j ACCEPT
+iptables          -D FORWARD -i wt0 -o br-lan -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 ```
 
 ## ⚠️ Disclaimer
 
-This script modifies firewall rules and routing tables. Always test in a safe environment first. The authors are not responsible for any network disruptions or security issues.
-
----
+This script edits firewall and routing state. Test in a safe environment before deploying to production routers.
